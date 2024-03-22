@@ -8,6 +8,7 @@ authors = ["yangxg <zmrenwu@163.com>"]
 python = "^3.8"
 pandas = "^1.1.3"
 ccxt = "^1.37.51"
+wechat = "^0.4.16"
 yufuquantsdk = {git = "https://github.com/yufuquant/yufuquant-sdk.git"}
 
 [tool.poetry.dev-dependencies]
