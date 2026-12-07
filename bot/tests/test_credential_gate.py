@@ -1,5 +1,3 @@
-"""credentialKey HTTP 403 must stop the process before exchange auth."""
-
 import os
 import socket
 import subprocess

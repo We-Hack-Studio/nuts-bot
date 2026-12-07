@@ -372,7 +372,7 @@ def cleanup():
 
 
 def bot_has_exited(pid):
-    """True once the worker has exited. A zombie still occupies the pid until reaped."""
+    """A zombie still occupies the pid until reaped."""
     if pid <= 0:
         return True
     try:
@@ -395,7 +395,6 @@ def bot_has_exited(pid):
 
 
 def credential_socket_problem(pid):
-    """One sample. A process that has already exited is not a failure."""
     if bot_has_exited(pid):
         return None
     for item in process_sockets(pid):
