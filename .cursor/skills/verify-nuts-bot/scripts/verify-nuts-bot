@@ -27,7 +27,7 @@ RUNS = Path("/tmp/verify-nuts-bot/runs")
 CURRENT = Path("/tmp/verify-nuts-bot/current")
 SDK_URL = (
     "git+https://github.com/We-Hack-Studio/nuts-sdk.git"
-    "@54ea379156b9f3c36a3ec05ba3d161b16ef43fc4"
+    "@94e84ba1ee0ac12ba889c6c744c951e54bb51ba4"
 )
 CREDENTIAL_KEY = "verify-not-a-real-key"
 CREDENTIAL_SECRET = "verify-not-a-secret"
@@ -90,13 +90,11 @@ def ensure_venv():
                 "pip",
                 "install",
                 "-q",
-                "pandas",
+                "pandas>=2.2.3,<3",
                 "ccxt>=4.5.6",
-                "httpx>=0.23",
-                "websockets==12.0",
                 "aiohttp",
+                SDK_URL,
             ],
-            [str(VENV_PY), "-m", "pip", "install", "-q", "--no-deps", SDK_URL],
         ]
         for command in installs:
             result = subprocess.run(command, capture_output=True, text=True, env=env)
