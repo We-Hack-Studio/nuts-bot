@@ -190,6 +190,7 @@ def test_get_take_profit_order():
         "price": 339.6,
         "side": Side.long,
         "qty": 1.5,
+        "extras": {},
     }
     assert tp_order == expected
 
@@ -209,6 +210,7 @@ def test_get_take_profit_order():
         "price": 340.6,
         "side": Side.short,
         "qty": 1.5,
+        "extras": {},
     }
     assert tp_order == expected
 
@@ -491,6 +493,7 @@ def test_prepare_add_pos_orders():
             "price": 359.6,
             "side": -1,
             "qty": 1.5,
+            "extras": {},
         },
         {
             "pair": "ETHUSDT",
@@ -562,6 +565,7 @@ def test_prepare_add_pos_orders():
             "price": 348.6,
             "side": 1,
             "qty": 1.5,
+            "extras": {},
         },
         {
             "pair": "ETHUSDT",
@@ -633,6 +637,7 @@ def test_prepare_add_pos_orders():
             "price": 359.6,
             "side": -1,
             "qty": 1000,
+            "extras": {},
         },
         {
             "pair": "ETHUSDT",
@@ -703,6 +708,7 @@ def test_prepare_add_pos_orders():
             "price": 348.6,
             "side": 1,
             "qty": 1000,
+            "extras": {},
         },
         {
             "pair": "ETHUSDT",

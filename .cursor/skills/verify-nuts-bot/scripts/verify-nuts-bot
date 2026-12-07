@@ -1,0 +1,983 @@
+#!/usr/bin/env python3
+"""Launch, check, drive, and stop one nuts-bot verification run.
+
+From the repository root:
+
+    .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot launch
+    .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot doctor
+    .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot drive evaluate-and-place-orders
+    .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot cleanup
+"""
+
+import argparse
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+VENV = Path("/tmp/verify-nuts-bot-py")
+VENV_PY = VENV / "bin" / "python"
+RUNS = Path("/tmp/verify-nuts-bot/runs")
+CURRENT = Path("/tmp/verify-nuts-bot/current")
+SDK_URL = (
+    "git+https://github.com/We-Hack-Studio/nuts-sdk.git"
+    "@54ea379156b9f3c36a3ec05ba3d161b16ef43fc4"
+)
+CREDENTIAL_KEY = "verify-not-a-real-key"
+CREDENTIAL_SECRET = "verify-not-a-secret"
+ROBOT_ID = "9001"
+FEATURES = (
+    "start-register-ping",
+    "sync-balance-position",
+    "evaluate-and-place-orders",
+    "idle-when-disabled",
+    "periodic-report",
+)
+
+
+def script_dir():
+    return Path(__file__).resolve().parent
+
+
+def repo_root():
+    # scripts -> verify-nuts-bot -> skills -> .cursor -> repo
+    return script_dir().parents[3]
+
+
+def evidence_dir(feature):
+    return script_dir().parent / "evidence" / feature
+
+
+def fail(message):
+    sys.stderr.write(message.rstrip() + "\n")
+    sys.exit(1)
+
+
+def ensure_venv():
+    if Path(sys.executable).resolve() == VENV_PY.resolve():
+        return
+    if not VENV_PY.exists():
+        try:
+            subprocess.run([sys.executable, "-m", "venv", str(VENV)], check=True)
+        except subprocess.CalledProcessError:
+            fail(
+                "python3 -m venv failed. On Debian/Ubuntu install the python3-venv "
+                "package (this proof VM ran `sudo apt-get install -y python3.12-venv`) "
+                "and run launch again."
+            )
+    probe = subprocess.run(
+        [
+            str(VENV_PY),
+            "-c",
+            "import aiohttp, ccxt.async_support, httpx, pandas, websockets, yufuquantsdk",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if probe.returncode != 0:
+        env = os.environ.copy()
+        env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+        installs = [
+            [
+                str(VENV_PY),
+                "-m",
+                "pip",
+                "install",
+                "-q",
+                "pandas",
+                "ccxt>=4.5.6",
+                "httpx>=0.23",
+                "websockets==12.0",
+                "aiohttp",
+            ],
+            [str(VENV_PY), "-m", "pip", "install", "-q", "--no-deps", SDK_URL],
+        ]
+        for command in installs:
+            result = subprocess.run(command, capture_output=True, text=True, env=env)
+            if result.returncode != 0:
+                sys.stderr.write(result.stdout)
+                sys.stderr.write(result.stderr)
+                fail("dependency install failed: " + " ".join(command))
+    os.execv(str(VENV_PY), [str(VENV_PY), str(Path(__file__).resolve()), *sys.argv[1:]])
+
+
+def run_dir():
+    if not CURRENT.exists():
+        fail("no verification run. Start one with launch.")
+    path = RUNS / CURRENT.read_text(encoding="utf-8").strip()
+    if not path.is_dir():
+        fail(f"verification run directory is missing: {path}")
+    return path
+
+
+def read_state(path=None):
+    path = path or run_dir()
+    state = {}
+    for line in (path / "state.env").read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        state[key] = value
+    state["_dir"] = str(path)
+    return state
+
+
+def write_state(path, state):
+    lines = [f"{key}={value}" for key, value in state.items()]
+    (path / "state.env").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def pid_alive(pid):
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def cmdline(pid):
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return ""
+    return raw.replace(b"\0", b" ").decode("utf-8", "replace")
+
+
+def parse_proc_addr(field):
+    ip_hex, port_hex = field.split(":")
+    port = int(port_hex, 16)
+    raw = bytes.fromhex(ip_hex)
+    if len(raw) == 4:
+        ip = socket.inet_ntoa(raw[::-1])
+    elif len(raw) == 16:
+        words = [raw[i : i + 4][::-1] for i in range(0, 16, 4)]
+        ip = socket.inet_ntop(socket.AF_INET6, b"".join(words))
+    else:
+        ip = ip_hex
+    return ip, port
+
+
+def process_sockets(pid):
+    inodes = set()
+    fd_dir = Path(f"/proc/{pid}/fd")
+    if not fd_dir.is_dir():
+        return []
+    for entry in fd_dir.iterdir():
+        try:
+            target = os.readlink(entry)
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target.endswith("]"):
+            inodes.add(target[len("socket:[") : -1])
+    found = []
+    for proc_file in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+        try:
+            lines = proc_file.read_text(encoding="utf-8").splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 10 or parts[9] not in inodes:
+                continue
+            local = parse_proc_addr(parts[1])
+            remote = parse_proc_addr(parts[2])
+            found.append({"local": local, "remote": remote, "state": parts[3]})
+    return found
+
+
+def loopback(ip):
+    return ip in {"127.0.0.1", "::1"} or ip.startswith("::ffff:127.")
+
+
+def socket_report(pid, port, role):
+    problems = []
+    established_ok = False
+    listening = False
+    lines = []
+    for item in process_sockets(pid):
+        local = f"{item['local'][0]}:{item['local'][1]}"
+        remote = f"{item['remote'][0]}:{item['remote'][1]}"
+        lines.append(f"state={item['state']} local={local} remote={remote}")
+        local_ip, local_port = item["local"]
+        remote_ip, remote_port = item["remote"]
+        if local_port == 7890 or remote_port == 7890:
+            problems.append("socket on hardcoded proxy port 7890")
+        if item["state"] == "0A" and local_port == port and loopback(local_ip):
+            listening = True
+        if item["state"] != "01" or remote_port == 0:
+            continue
+        if not loopback(remote_ip):
+            problems.append(f"external socket {remote}")
+            continue
+        if role == "bot" and remote_port != port:
+            problems.append(f"unexpected local socket {remote}")
+            continue
+        established_ok = True
+    return problems, established_ok, listening, lines
+
+
+def http_status(url, api_key=None):
+    request = urllib.request.Request(url)
+    if api_key is not None:
+        request.add_header("X-Api-Key", api_key)
+    try:
+        with urllib.request.urlopen(request, timeout=2) as response:
+            return response.status, response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace")
+    except urllib.error.URLError as exc:
+        return 0, str(exc.reason)
+
+
+def journal_events(path):
+    events = []
+    if not path.exists():
+        return events
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            events.append(json.loads(line))
+    return events
+
+
+def bot_log(state):
+    path = Path(state["_dir"]) / "bot.stderr"
+    if not path.exists():
+        return ""
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def enabled_flag(state):
+    return (Path(state["_dir"]) / "enabled").read_text(encoding="utf-8").strip() == "1"
+
+
+def exchange_state(state):
+    return json.loads(
+        (Path(state["_dir"]) / "exchange_state.json").read_text(encoding="utf-8")
+    )
+
+
+def secrets_of(state):
+    return [state["API_KEY"], CREDENTIAL_KEY, CREDENTIAL_SECRET]
+
+
+def redact(text, state):
+    for secret in secrets_of(state):
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    return text
+
+
+def wait_until(predicate, timeout):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.2)
+    return None
+
+
+def port_free(port):
+    """True when nothing is listening. TIME_WAIT from a previous run does not count."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind(("127.0.0.1", port))
+    except OSError:
+        return False
+    finally:
+        probe.close()
+    return True
+
+
+def spawn(command, env, cwd, stdout_path, stderr_path):
+    stdout = open(stdout_path, "w", encoding="utf-8")
+    stderr = open(stderr_path, "w", encoding="utf-8")
+    try:
+        proc = subprocess.Popen(
+            command,
+            cwd=cwd,
+            env=env,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=True,
+        )
+    finally:
+        stdout.close()
+        stderr.close()
+    return proc.pid
+
+
+def stop_pid(pid, marker):
+    if not pid_alive(pid):
+        return "dead"
+    command = cmdline(pid)
+    if marker not in command:
+        return f"refused: pid {pid} cmdline does not contain {marker}"
+    os.kill(pid, signal.SIGTERM)
+    deadline = time.time() + 3
+    while time.time() < deadline and pid_alive(pid):
+        time.sleep(0.1)
+    if pid_alive(pid):
+        os.kill(pid, signal.SIGKILL)
+        time.sleep(0.2)
+    return "stopped" if not pid_alive(pid) else "still-alive"
+
+
+def cleanup():
+    if not CURRENT.exists():
+        print("cleanup: no verification run")
+        return
+    run_id = CURRENT.read_text(encoding="utf-8").strip()
+    path = RUNS / run_id
+    if not (path / "state.env").exists():
+        CURRENT.unlink(missing_ok=True)
+        print("cleanup: state already gone")
+        return
+    state = read_state(path)
+    notes = []
+    notes.append(
+        "standin "
+        + stop_pid(int(state.get("STANDIN_PID", "0")), "standin.py")
+    )
+    notes.append("bot " + stop_pid(int(state.get("BOT_PID", "0")), "launch_bot.py"))
+    if state.get("CREATED_DOT_LOGS") == "1":
+        logs = repo_root() / ".logs"
+        bot_log_path = logs / "bot.log"
+        if bot_log_path.is_file():
+            bot_log_path.unlink()
+        try:
+            logs.rmdir()
+        except OSError:
+            if logs.exists():
+                notes.append(f"left {logs} in place")
+    evidence = script_dir().parent / "evidence"
+    if path.exists():
+        for child in path.iterdir():
+            if child.is_file():
+                child.unlink()
+        path.rmdir()
+    if CURRENT.exists() and CURRENT.read_text(encoding="utf-8").strip() == run_id:
+        CURRENT.unlink()
+    print("cleanup: " + "; ".join(notes))
+    print(f"cleanup: evidence kept at {evidence}")
+
+
+def launch(disabled):
+    if CURRENT.exists():
+        try:
+            state = read_state()
+        except SystemExit:
+            CURRENT.unlink(missing_ok=True)
+            state = None
+        if state and pid_alive(int(state.get("BOT_PID", "0"))):
+            fail(
+                "a verification bot is already running "
+                f"(run {state['RUN_ID']}, pid {state['BOT_PID']}). "
+                "cleanup that run before launching another. "
+                "One checkout shares .logs/bot.log, so two bots are not isolated."
+            )
+        cleanup()
+    port = int(os.environ.get("NUTS_BOT_VERIFY_PORT", "8765"))
+    if not port_free(port):
+        fail(
+            f"127.0.0.1:{port} is already in use. "
+            "Set NUTS_BOT_VERIFY_PORT to a free port or stop the process you started."
+        )
+    run_id = time.strftime("r%Y%m%dT%H%M%SZ", time.gmtime()) + f"{os.getpid():x}"
+    path = RUNS / run_id
+    path.mkdir(parents=True)
+    CURRENT.write_text(run_id + "\n", encoding="utf-8")
+    api_key = f"verify-nuts-bot-{run_id}"
+    (path / "enabled").write_text("0\n" if disabled else "1\n", encoding="utf-8")
+    (path / "exchange_state.json").write_text(
+        json.dumps(
+            {
+                "balance": 1000.0,
+                "position": {
+                    "qty": 0.0,
+                    "side": 0,
+                    "liq_price": 0.0,
+                    "avg_price": 0.0,
+                    "unrealized_pnl": 0.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = {
+        "robotId": int(ROBOT_ID),
+        "restApiBaseUrl": f"http://127.0.0.1:{port}/api/v1",
+        "wsApiUri": f"ws://127.0.0.1:{port}/ws/v1/streams/",
+        "apiKey": api_key,
+        # Empty forces a direct connection. The mock must not inherit :7890.
+        "httpProxy": "",
+    }
+    (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (path / "api.jsonl").write_text("", encoding="utf-8")
+    (path / "orders.jsonl").write_text("", encoding="utf-8")
+    logs = repo_root() / ".logs"
+    created_logs = "0" if logs.exists() else "1"
+    state = {
+        "RUN_ID": run_id,
+        "PORT": str(port),
+        "ROBOT_ID": ROBOT_ID,
+        "API_KEY": api_key,
+        "LAUNCH_DISABLED": "1" if disabled else "0",
+        "CREATED_DOT_LOGS": created_logs,
+        "STANDIN_PID": "0",
+        "BOT_PID": "0",
+    }
+    write_state(path, state)
+    base_env = os.environ.copy()
+    for key in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        base_env.pop(key, None)
+    base_env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+    base_env["no_proxy"] = base_env["NO_PROXY"]
+    base_env["PYTHONUNBUFFERED"] = "1"
+    base_env["NUTS_BOT_VERIFY_PORT"] = str(port)
+    base_env["NUTS_BOT_VERIFY_API_KEY"] = api_key
+    base_env["NUTS_BOT_VERIFY_ROBOT_ID"] = ROBOT_ID
+    base_env["NUTS_BOT_VERIFY_API_JOURNAL"] = str(path / "api.jsonl")
+    base_env["NUTS_BOT_VERIFY_ENABLED_FILE"] = str(path / "enabled")
+    try:
+        standin_pid = spawn(
+            [str(VENV_PY), str(script_dir() / "standin.py")],
+            base_env,
+            str(script_dir()),
+            path / "standin.stdout",
+            path / "standin.stderr",
+        )
+        state["STANDIN_PID"] = str(standin_pid)
+        write_state(path, state)
+        if not wait_until(lambda: not port_free(port), 10):
+            fail("stand-in did not bind 127.0.0.1:%s\n%s" % (port, (path / "standin.stderr").read_text(encoding="utf-8", errors="replace")[-2000:]))
+        bot_env = base_env.copy()
+        bot_env["PYTHONPATH"] = os.pathsep.join([str(repo_root()), str(script_dir())])
+        bot_env["NUTS_BOT_REPO"] = str(repo_root())
+        bot_env["NUTS_BOT_VERIFY_SCRIPTS"] = str(script_dir())
+        bot_env["NUTS_BOT_VERIFY_CONFIG"] = str(path / "config.json")
+        bot_env["NUTS_BOT_VERIFY_ORDER_JOURNAL"] = str(path / "orders.jsonl")
+        bot_env["NUTS_BOT_VERIFY_EXCHANGE_STATE"] = str(path / "exchange_state.json")
+        bot_env["NUTS_BOT_VERIFY_MOCK"] = "1"
+        bot_pid = spawn(
+            [str(VENV_PY), str(script_dir() / "launch_bot.py"), str(path / "config.json")],
+            bot_env,
+            str(repo_root()),
+            path / "bot.stdout",
+            path / "bot.stderr",
+        )
+        state["BOT_PID"] = str(bot_pid)
+        write_state(path, state)
+
+        def ready():
+            if not pid_alive(bot_pid):
+                return "dead"
+            stderr_path = path / "bot.stderr"
+            log = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.exists() else ""
+            pinged = any(
+                event.get("method") == "POST" and event.get("path", "").endswith("/ping/")
+                for event in journal_events(path / "api.jsonl")
+            )
+            if "Robot is ready to start" in log and pinged:
+                return "ready"
+            return None
+
+        result = wait_until(ready, 25)
+        if result != "ready":
+            tail = (path / "bot.stderr").read_text(encoding="utf-8", errors="replace")[-2500:]
+            fail(f"worker did not become ready ({result}). stderr tail:\n{tail}")
+    except BaseException:
+        cleanup()
+        raise
+    print(f"RUN_ID={run_id}")
+    print(f"RUN_DIR={path}")
+    print(f"PORT={port}")
+    print(f"ROBOT_ID={ROBOT_ID}")
+    print("READY=1")
+
+
+def doctor_report(state):
+    lines = []
+    problems = []
+    bot_pid = int(state["BOT_PID"])
+    standin_pid = int(state["STANDIN_PID"])
+    port = int(state["PORT"])
+    expected_config = str(Path(state["_dir"]) / "config.json")
+    bot_cmd = cmdline(bot_pid)
+    if not pid_alive(bot_pid) or "launch_bot.py" not in bot_cmd:
+        problems.append("bot pid is not the launch_bot.py process this run started")
+    elif expected_config not in bot_cmd:
+        problems.append("bot cmdline does not point at this run's config")
+    if not pid_alive(standin_pid) or "standin.py" not in cmdline(standin_pid):
+        problems.append("stand-in pid is not the standin.py process this run started")
+    log = bot_log(state)
+    ready = "Robot is ready to start" in log
+    if not ready:
+        problems.append("bot log is missing 'Robot is ready to start'")
+    pinged = any(
+        event.get("method") == "POST" and str(event.get("path", "")).endswith("/ping/")
+        for event in journal_events(Path(state["_dir"]) / "api.jsonl")
+    )
+    if not pinged:
+        problems.append("stand-in journal has no POST ping")
+    bot_problems, bot_connected, _bot_listen, bot_lines = socket_report(bot_pid, port, "bot")
+    standin_problems, _standin_connected, standin_listen, standin_lines = socket_report(
+        standin_pid, port, "standin"
+    )
+    problems.extend("bot " + item for item in bot_problems)
+    problems.extend("stand-in " + item for item in standin_problems)
+    if not standin_listen:
+        problems.append(f"stand-in is not listening on 127.0.0.1:{port}")
+    if not bot_connected:
+        problems.append(f"bot has no established socket to 127.0.0.1:{port}")
+    url = f"http://127.0.0.1:{port}/api/v1/robots/{state['ROBOT_ID']}/"
+    status, body = http_status(url, state["API_KEY"])
+    if status != 200:
+        problems.append(f"GET robot returned {status}")
+    else:
+        payload = json.loads(body)
+        if payload.get("exchange", {}).get("code") != "binance":
+            problems.append("GET robot exchange code is not binance")
+        if bool(payload.get("enabled")) != enabled_flag(state):
+            problems.append("GET robot enabled does not match the fixture file")
+    rejected, _ignored = http_status(url, "wrong-verification-key")
+    if rejected != 401:
+        problems.append(f"GET robot without the run key returned {rejected}, want 401")
+    lines.append("doctor: " + ("ok" if not problems else "fail"))
+    lines.append(f"run_id: {state['RUN_ID']}")
+    lines.append(f"bot_pid: {bot_pid}")
+    lines.append(f"standin_pid: {standin_pid}")
+    lines.append(f"port: {port}")
+    lines.append(f"robot_id: {state['ROBOT_ID']}")
+    lines.append("ready_log: " + ("yes" if ready else "no"))
+    lines.append("ping: " + ("yes" if pinged else "no"))
+    lines.append("listen: " + ("yes" if standin_listen else "no"))
+    lines.append("proxy_7890: " + ("present" if any("7890" in item for item in problems) else "absent"))
+    external = [item for item in problems if item.startswith("bot external") or item.startswith("stand-in external")]
+    lines.append("external_sockets: " + ("none" if not external else "; ".join(external)))
+    lines.append("robot_enabled: " + ("true" if enabled_flag(state) else "false"))
+    lines.append("auth_rejected_without_key: " + ("yes" if rejected == 401 else "no"))
+    lines.append("bot_sockets:")
+    lines.extend("  " + item for item in bot_lines)
+    lines.append("standin_sockets:")
+    lines.extend("  " + item for item in standin_lines)
+    if problems:
+        lines.append("problems:")
+        lines.extend("- " + item for item in problems)
+    return not problems, "\n".join(lines) + "\n"
+
+
+def doctor():
+    ok, text = doctor_report(read_state())
+    sys.stdout.write(text)
+    sys.exit(0 if ok else 1)
+
+
+def git_facts():
+    def run(args):
+        result = subprocess.run(args, cwd=repo_root(), capture_output=True, text=True)
+        return result.stdout.strip()
+
+    return run(["git", "rev-parse", "HEAD"]), run(["git", "status", "--short"])
+
+
+def write_evidence(state, feature, extra_lines, ok):
+    target = evidence_dir(feature)
+    target.mkdir(parents=True, exist_ok=True)
+    run = Path(state["_dir"])
+    mapping = {
+        "bot.stderr.txt": (run / "bot.stderr").read_text(encoding="utf-8", errors="replace"),
+        "api-journal.jsonl": (run / "api.jsonl").read_text(encoding="utf-8", errors="replace"),
+        "orders.jsonl": (run / "orders.jsonl").read_text(encoding="utf-8", errors="replace"),
+    }
+    for name, text in mapping.items():
+        (target / name).write_text(redact(text, state), encoding="utf-8")
+    _ok, doctor_text = doctor_report(state)
+    (target / "doctor.txt").write_text(redact(doctor_text, state), encoding="utf-8")
+    _problems, _connected, _listen, bot_lines = socket_report(
+        int(state["BOT_PID"]), int(state["PORT"]), "bot"
+    )
+    (target / "sockets.txt").write_text("\n".join(bot_lines) + "\n", encoding="utf-8")
+    sha, status = git_facts()
+    manifest = [
+        f"feature: {feature}",
+        "result: " + ("PASS" if ok else "FAIL"),
+        f"run_id: {state['RUN_ID']}",
+        f"git_head: {sha}",
+        "git_status:",
+        status or "(clean)",
+        *extra_lines,
+    ]
+    (target / "manifest.txt").write_text(redact("\n".join(manifest) + "\n", state), encoding="utf-8")
+    return target
+
+
+def first_open_batch(events):
+    seen_cancel = False
+    places = []
+    for event in events:
+        if event.get("event") == "cancel" and not seen_cancel:
+            if event.get("n") != 0:
+                return None, "first cancel was not an empty book"
+            seen_cancel = True
+            continue
+        if not seen_cancel:
+            continue
+        if event.get("event") == "cancel":
+            return None, "second cancel arrived before four opening orders"
+        if event.get("event") == "place":
+            places.append(event["order"])
+            if len(places) == 4:
+                return places, ""
+    return None, "opening batch of four orders was not found"
+
+
+def require(condition, message, errors):
+    if not condition:
+        errors.append(message)
+
+
+def robot_log_texts(state):
+    texts = []
+    for item in journal_events(Path(state["_dir"]) / "api.jsonl"):
+        payload = item.get("payload") or {}
+        message = payload.get("message") or {}
+        if message.get("category") == "robotLog":
+            texts.append((message.get("data") or {}).get("text", ""))
+    return texts
+
+
+def drive_start(state, errors):
+    log = bot_log(state)
+    events = journal_events(Path(state["_dir"]) / "api.jsonl")
+    texts = robot_log_texts(state)
+    require("Starting robot..." in log, "missing Starting robot...", errors)
+    require("Robot is ready to start" in log, "missing Robot is ready to start", errors)
+    require(any("机器人正在启动..." in text for text in texts), "missing 机器人正在启动...", errors)
+    require(
+        any(item.get("method") == "GET" and item.get("path", "").endswith(f"/robots/{ROBOT_ID}/") for item in events),
+        "missing GET robot",
+        errors,
+    )
+    require(
+        any(item.get("path", "").endswith("/credentialKey/") for item in events),
+        "missing GET credentialKey",
+        errors,
+    )
+    require(
+        any(item.get("method") == "POST" and item.get("path", "").endswith("/ping/") for item in events),
+        "missing POST ping",
+        errors,
+    )
+    blobs = []
+    for item in events:
+        if item.get("kind") == "ws" and item.get("event") == "message":
+            blobs.append(json.dumps(item.get("payload"), ensure_ascii=False))
+    orders = journal_events(Path(state["_dir"]) / "orders.jsonl")
+    require(
+        any(
+            item.get("event") == "proxy" and item.get("proxy") == "" and item.get("trust_env") is False
+            for item in orders
+        ),
+        "empty httpProxy did not force a direct connection",
+        errors,
+    )
+    require(
+        not any(item.get("event") in {"use_test_net", "use_test_environment"} for item in orders),
+        "mock proof called a test-net or demo network",
+        errors,
+    )
+    require(any('"cmd": "auth"' in blob for blob in blobs), "missing websocket auth", errors)
+    require(
+        any(f"robot#{ROBOT_ID}.log" in blob for blob in blobs),
+        "missing websocket subscribe robot#9001.log",
+        errors,
+    )
+    return ["ws_auth: yes" if not errors else "ws_auth: see errors"]
+
+
+def position_uploaded(state):
+    want = exchange_state(state)["position"]
+    balance = float(exchange_state(state)["balance"])
+    events = journal_events(Path(state["_dir"]) / "api.jsonl")
+    balance_ok = False
+    position_ok = False
+    for item in events:
+        if item.get("method") == "PATCH" and isinstance(item.get("body"), dict):
+            if float(item["body"].get("total_balance", -1)) == balance:
+                balance_ok = True
+        if item.get("method") == "PUT" and item.get("path", "").endswith("/positionStore/"):
+            body = item.get("body")
+            if int(want["side"]) == 0:
+                position_ok = body == []
+            elif isinstance(body, list) and body:
+                row = body[0]
+                position_ok = (
+                    int(row.get("side")) == int(want["side"])
+                    and float(row.get("qty")) == float(want["qty"])
+                    and float(row.get("avgPrice")) == float(want["avg_price"])
+                    and float(row.get("liqPrice")) == float(want["liq_price"])
+                    and float(row.get("unrealizedPnl")) == float(want["unrealized_pnl"])
+                )
+    return balance_ok and position_ok
+
+
+def drive_sync(state, errors):
+    if not enabled_flag(state):
+        errors.append(
+            "precondition: robot fixture is disabled, so trade_once never copies "
+            "balance or position. Relaunch without --disabled."
+        )
+        return []
+    found = wait_until(lambda: position_uploaded(state), 25)
+    if not found:
+        errors.append("balance PATCH or position PUT did not match the exchange fixture")
+    position = exchange_state(state)["position"]
+    return [
+        f"balance_reported: {exchange_state(state)['balance']}",
+        "position_side: " + str(position["side"]),
+    ]
+
+
+def drive_orders(state, errors):
+    if not enabled_flag(state):
+        errors.append("precondition: robot fixture is disabled. Relaunch without --disabled.")
+        return []
+    position = exchange_state(state)["position"]
+    if int(position["side"]) != 0 or float(position["qty"]) != 0:
+        errors.append(
+            "precondition: exchange fixture is not flat. evaluate-and-place-orders "
+            "needs the default flat position so the worker opens a new grid."
+        )
+        return []
+    found = wait_until(
+        lambda: "Orders was placed, waiting for filling..." in bot_log(state),
+        20,
+    )
+    if not found:
+        errors.append("missing log Orders was placed, waiting for filling...")
+    log = bot_log(state)
+    require("Indicator {side: 1, rw:" in log, "indicator side was not 1", errors)
+    require("Preparing open position orders..." in log, "missing Preparing open position orders...", errors)
+    require("Traceback" not in log, "worker log contains a traceback", errors)
+    events = journal_events(Path(state["_dir"]) / "orders.jsonl")
+    require(
+        any(item.get("event") == "init" and item.get("class") == "MockExchange" for item in events),
+        "order journal has no MockExchange init",
+        errors,
+    )
+    require(
+        any(item.get("event") == "prepare" and item.get("test_net") is False for item in events),
+        "prepare did not record test_net false",
+        errors,
+    )
+    require(
+        not any(item.get("event") == "use_test_net" for item in events),
+        "use_test_net was called",
+        errors,
+    )
+    require(
+        any(
+            item.get("event") == "candles" and item.get("period") == "1m" and item.get("n") == 201
+            for item in events
+        ),
+        "candles call was not 201 x 1m",
+        errors,
+    )
+    places, why = first_open_batch(events)
+    if places is None:
+        errors.append(why)
+        return ["orders_placed: 0"]
+    for order in places:
+        if order.get("pair") != "ETHUSDT" or order.get("order_type") != "limit" or int(order.get("side")) != 1:
+            errors.append(f"unexpected opening order {order}")
+        if abs(float(order.get("qty")) - 0.3) > 1e-9:
+            errors.append(f"unexpected opening qty {order.get('qty')}")
+    ws_hit = False
+    for item in journal_events(Path(state["_dir"]) / "api.jsonl"):
+        payload = item.get("payload") or {}
+        message = payload.get("message") or {}
+        text = (message.get("data") or {}).get("text", "")
+        if message.get("category") == "robotLog" and "已挂单，等待成交" in text:
+            ws_hit = True
+    require(ws_hit, "websocket robotLog is missing 已挂单，等待成交", errors)
+    return ["orders_placed: 4", "log_orders_placed: yes", "ws_order_log: " + ("yes" if ws_hit else "no")]
+
+
+def drive_idle(state, errors):
+    if enabled_flag(state):
+        errors.append(
+            "precondition: fixture is still enabled. Run `launch --disabled`, "
+            "or `fixture enabled false` on this run, then drive again. "
+            "This command does not flip the fixture itself."
+        )
+        return []
+    found = wait_until(lambda: "Robot it not enabled" in bot_log(state), 15)
+    if not found:
+        errors.append("missing log 'Robot it not enabled'")
+    before = sum(
+        1
+        for item in journal_events(Path(state["_dir"]) / "orders.jsonl")
+        if item.get("event") == "place"
+    )
+    time.sleep(12)
+    after = sum(
+        1
+        for item in journal_events(Path(state["_dir"]) / "orders.jsonl")
+        if item.get("event") == "place"
+    )
+    if after != before:
+        errors.append(f"place events grew while disabled ({before} -> {after})")
+    if state.get("LAUNCH_DISABLED") == "1" and after != 0:
+        errors.append("launch --disabled still placed orders")
+    require(
+        any("未开启机器人..." in text for text in robot_log_texts(state)),
+        "missing websocket text 未开启机器人...",
+        errors,
+    )
+    return [f"place_events: {after}", "disabled_log: yes"]
+
+
+def drive_report(state, errors):
+    if not enabled_flag(state):
+        errors.append(
+            "precondition: robot fixture is disabled. report() reads position "
+            "and raises until trade_once has synced one. Relaunch without --disabled."
+        )
+        return []
+    needles = (
+        "总况 <pair: ETHUSDT, target_currency: USDT>",
+        "当前持仓情况：",
+        "Store：",
+    )
+    found = wait_until(lambda: all(needle in bot_log(state) for needle in needles), 45)
+    if not found:
+        errors.append("periodic report lines did not appear within 45s")
+    return ["report_lines: " + ("yes" if found else "no")]
+
+
+def drive(feature):
+    if feature not in FEATURES:
+        fail("unknown feature %s. Choose one of: %s" % (feature, ", ".join(FEATURES)))
+    state = read_state()
+    ok, text = doctor_report(state)
+    if not ok:
+        sys.stdout.write(text)
+        fail("doctor failed; not driving")
+    errors = []
+    extra = []
+    if feature == "start-register-ping":
+        extra = drive_start(state, errors)
+    elif feature == "sync-balance-position":
+        extra = drive_sync(state, errors)
+    elif feature == "evaluate-and-place-orders":
+        extra = drive_start(state, errors) + drive_orders(state, errors)
+    elif feature == "idle-when-disabled":
+        extra = drive_idle(state, errors)
+    elif feature == "periodic-report":
+        extra = drive_report(state, errors)
+    passed = not errors
+    if errors:
+        extra = extra + ["errors:"] + ["- " + item for item in errors]
+    target = write_evidence(state, feature, extra, passed)
+    print("drive: " + ("ok" if passed else "fail"))
+    print(f"feature: {feature}")
+    for line in extra:
+        print(line)
+    print(f"EVIDENCE={target.relative_to(repo_root())}")
+    print(f"EVIDENCE_ABS={target}")
+    if not passed:
+        sys.exit(1)
+
+
+def fixture_enabled(value):
+    state = read_state()
+    if value not in {"true", "false"}:
+        fail("fixture enabled expects true or false")
+    (Path(state["_dir"]) / "enabled").write_text("1\n" if value == "true" else "0\n", encoding="utf-8")
+    print(f"fixture: enabled={value}")
+
+
+def fixture_position(args):
+    state = read_state()
+    payload = {
+        "balance": 1000.0,
+        "position": {
+            "qty": args.qty,
+            "side": args.side,
+            "liq_price": args.liq_price,
+            "avg_price": args.avg_price,
+            "unrealized_pnl": args.unrealized_pnl,
+        },
+    }
+    (Path(state["_dir"]) / "exchange_state.json").write_text(
+        json.dumps(payload),
+        encoding="utf-8",
+    )
+    print(
+        "fixture: position side=%s qty=%s avg_price=%s liq_price=%s unrealized_pnl=%s"
+        % (args.side, args.qty, args.avg_price, args.liq_price, args.unrealized_pnl)
+    )
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description="Drive one nuts-bot verification run.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    launch_parser = sub.add_parser("launch", help="start the stand-in and the worker")
+    launch_parser.add_argument("--disabled", action="store_true")
+    sub.add_parser("doctor", help="read-only health check")
+    drive_parser = sub.add_parser("drive", help="exercise one mapped feature")
+    drive_parser.add_argument("feature")
+    sub.add_parser("cleanup", help="stop the processes this run started")
+    fixture = sub.add_parser("fixture", help="change the stand-in robot or exchange fixture")
+    fixture_sub = fixture.add_subparsers(dest="fixture_command", required=True)
+    enabled = fixture_sub.add_parser("enabled")
+    enabled.add_argument("value", choices=("true", "false"))
+    position = fixture_sub.add_parser("position")
+    position.add_argument("--side", type=int, required=True)
+    position.add_argument("--qty", type=float, required=True)
+    position.add_argument("--avg-price", type=float, required=True)
+    position.add_argument("--liq-price", type=float, required=True)
+    position.add_argument("--unrealized-pnl", type=float, required=True)
+    return parser
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "cleanup" and Path(sys.executable).resolve() != VENV_PY.resolve():
+        cleanup()
+        return
+    ensure_venv()
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.command == "launch":
+        launch(args.disabled)
+    elif args.command == "doctor":
+        doctor()
+    elif args.command == "drive":
+        drive(args.feature)
+    elif args.command == "cleanup":
+        cleanup()
+    elif args.command == "fixture" and args.fixture_command == "enabled":
+        fixture_enabled(args.value)
+    elif args.command == "fixture" and args.fixture_command == "position":
+        fixture_position(args)
+
+
+if __name__ == "__main__":
+    main()
