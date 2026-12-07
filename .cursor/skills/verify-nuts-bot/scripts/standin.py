@@ -123,11 +123,18 @@ async def get_credential(request):
     return web.json_response(CREDENTIAL)
 
 
+def load_parameters():
+    path = os.environ.get("NUTS_BOT_VERIFY_PARAMETERS_FILE")
+    if not path:
+        return PARAMETERS
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
 async def get_parameters(request):
     if not authorized(request):
         return reject(request)
     record({"kind": "rest", "method": "GET", "path": request.path, "status": 200})
-    return web.json_response(PARAMETERS)
+    return web.json_response(load_parameters())
 
 
 async def post_ping(request):

@@ -29,17 +29,19 @@ worker 离开坚果 API 无法进入可用状态。`Bot._prepare` 会先做 webs
 2. 虚拟环境里还没有依赖时，执行：
 
 ```bash
-/tmp/verify-nuts-bot-py/bin/python -m pip install 'pandas>=2.2.3,<3' 'ccxt>=4.5.6' aiohttp 'git+https://github.com/We-Hack-Studio/nuts-sdk.git@94e84ba1ee0ac12ba889c6c744c951e54bb51ba4'
+/tmp/verify-nuts-bot-py/bin/python -m pip install 'pandas>=2.2.3,<3' 'ccxt>=4.5.6' aiohttp 'git+https://github.com/We-Hack-Studio/nuts-sdk.git@94e84ba1ee0ac12ba889c6c744c951e54bb51ba4' 'websockets>=10.4,<11'
 ```
 
-这次安装跟锁对齐：`pandas` 用 `^2.2.3`（锁里是 2.3.3），`ccxt>=4.5.6` 与 `requirements.txt` 相同（锁在 Python >=3.10 上是 4.5.96，在 3.9 上是 4.5.64，两版都有 `enable_demo_trading`）。SDK 使用锁里的 `resolved_reference`，并带上它自己的 `httpx 0.14.3` 和 `websockets 8.1`。`requirements.txt` 里的 `wechat` 没有被 worker 导入，不安装。
+这次安装跟锁对齐：`pandas` 用 `^2.2.3`（锁里是 2.3.3），`ccxt>=4.5.6` 与 `requirements.txt` 相同（锁在 Python >=3.10 上是 4.5.96，在 3.9 上是 4.5.64，两版都有 `enable_demo_trading`）。SDK 使用锁里的 `resolved_reference`，并带上它自己的 `httpx 0.14.3`。SDK 声明的 `websockets` 是 `>=8.1,<9`。8.1 在连接时把 `loop` 传给 `asyncio.Lock`，Python 3.10 起这个参数已经删除，所以 3.12 上套接字打不开，stderr 里会留下 `Traceback`。验收在 SDK 之后再装 `websockets>=10.4,<11`。10.4 仍提供 `WebSocketClientProtocol`。`requirements.txt` 里的 `wechat` 没有被 worker 导入，不安装。
 
 3. 在 `127.0.0.1:8765`（可用 `NUTS_BOT_VERIFY_PORT` 改）启动 `scripts/standin.py`。它实现 SDK 实际请求的路径：`GET/PATCH/PUT/POST /api/v1/robots/9001/...` 和 `GET /ws/v1/streams/`。机器人 9001，`linear_perpetual`，`ETHUSDT`，`test_net` 为 false，默认 enabled。策略参数、201 根上涨 K 线、余额 1000 USDT、空仓都由这个替身和 mock 提供。
 4. 用 `scripts/launch_bot.py` 启动真实的 `main.py`。启动前把 `bot.exchanges.EXCHANGE_TABLE["binance"]` 换成 `MockExchange`。工厂只返回 Binance。不替换的话，`prepare()` 会去连交易所。验收不允许那样做。生成的配置带 `"httpProxy": ""`，产品代码会调用 `configure_http_proxy("", trust_env=False)`，强制直连，不使用 `127.0.0.1:7890`。harness 还会从子进程环境里去掉 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`，并设置 `NO_PROXY=127.0.0.1,localhost,::1`。
 
 `launch --disabled` 把替身里的机器人设为关闭，其余相同。
 
-`launch --credential-denied` 只给替身进程设置 `NUTS_BOT_VERIFY_CREDENTIAL_STATUS=403`。替身的 `GET /api/v1/robots/9001/credentialKey/` 返回 403，`detail` 是「实盘机器人需先完成模拟和币安模拟盘验证」。worker 打出 `credentialKey refused:` 和这句正文后退出。这条命令不会等到 `Robot is ready to start`。成功时 stdout 含 `STOPPED=1`。`orders.jsonl` 没有 `auth` 事件。
+`launch --credential-denied` 只给替身进程设置 `NUTS_BOT_VERIFY_CREDENTIAL_STATUS=403`。替身的 `GET /api/v1/robots/9001/credentialKey/` 返回 403，`detail` 是「实盘机器人需先完成模拟和币安模拟盘验证」。worker 打出 `credentialKey refused:` 和这句正文后退出。这条命令不会等到 `Robot is ready to start`。成功时 stdout 含 `STOPPED=1`。`orders.jsonl` 没有 `auth` 事件。这条命令不设置指定价格参数，即使同时带了 `--limit-entry-exit`。
+
+`launch --limit-entry-exit` 在运行目录写入 `strategy-parameters.json`，内容是 `{"entry_price": 102, "exit_price": 110, "direction": 1, "amount": 0.2}`。只有替身进程拿到 `NUTS_BOT_VERIFY_PARAMETERS_FILE`。`state.env` 里 `LIMIT_ENTRY_EXIT=1`。默认 `launch` 不写这个文件，替身仍返回代码里的 `PARAMETERS`。`evaluate-and-place-orders` 仍看到网格参数，并仍期望 4 笔 ETHUSDT 限价买单，数量 0.3。
 
 就绪的含义是可用，不是进程还活着。`launch` 会一直等到下面两条同时出现，最多 25 秒：
 
@@ -82,6 +84,7 @@ worker 离开坚果 API 无法进入可用状态。`Bot._prepare` 会先做 webs
 - `start-register-ping`
 - `sync-balance-position`
 - `evaluate-and-place-orders`
+- `paper-limit-entry-exit`
 - `idle-when-disabled`
 - `periodic-report`
 
