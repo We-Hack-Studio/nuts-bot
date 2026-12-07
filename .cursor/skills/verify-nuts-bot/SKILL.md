@@ -21,19 +21,18 @@ nuts-bot 是坚果量化的交易所侧常驻 worker。用户不操作网页，�
 
 ## Launch
 
-worker 离开坚果 API 无法进入可用状态。`Bot._prepare` 会先做 websocket `auth`/`sub`，再 `GET /robots/{id}/` 和 `GET /robots/{id}/credentialKey/`，然后 `exchange.prepare()`。这些调用失败时进程到不了 `Robot is ready to start`。本仓库没有随附的 nuts 服务，`pyproject.toml` 里的 SDK 地址 `https://github.com/yufuquant/yufuquant-sdk.git` 现在返回 404。
+worker 离开坚果 API 无法进入可用状态。`Bot._prepare` 会先做 websocket `auth`/`sub`，再 `GET /robots/{id}/` 和 `GET /robots/{id}/credentialKey/`，然后 `exchange.prepare()`。这些调用失败时进程到不了 `Robot is ready to start`。本仓库没有随附的 nuts 服务。SDK 包名仍是 `yufuquantsdk`，来自 `https://github.com/We-Hack-Studio/nuts-sdk.git`（`poetry.lock` 的 `resolved_reference` 是 `94e84ba1ee0ac12ba889c6c744c951e54bb51ba4`，`clients.py` 与 `54ea379` 相同）。
 
-因此 launch 做了这些事，后三项是相对「已装好 Python 3.8、poetry 能装上锁定依赖、旁边有真 nuts API、允许连交易所」的目标环境多出来的：
+因此 launch 做了这些事，后三项是相对「已装好 Python 3.9、poetry 能装上锁定依赖、旁边有真 nuts API、允许连交易所」的目标环境多出来的：
 
 1. 用当前解释器创建 `/tmp/verify-nuts-bot-py`。若 `python3 -m venv` 因缺少 `ensurepip` 失败，先安装发行版的 `python3-venv`。这次证明用的虚拟机执行过 `sudo apt-get install -y python3.12-venv`。
 2. 虚拟环境里还没有依赖时，执行：
 
 ```bash
-/tmp/verify-nuts-bot-py/bin/python -m pip install pandas 'ccxt>=4.5.6' 'httpx>=0.23' 'websockets==12.0' aiohttp
-/tmp/verify-nuts-bot-py/bin/python -m pip install --no-deps 'git+https://github.com/We-Hack-Studio/nuts-sdk.git@54ea379156b9f3c36a3ec05ba3d161b16ef43fc4'
+/tmp/verify-nuts-bot-py/bin/python -m pip install 'pandas>=2.2.3,<3' 'ccxt>=4.5.6' aiohttp 'git+https://github.com/We-Hack-Studio/nuts-sdk.git@94e84ba1ee0ac12ba889c6c744c951e54bb51ba4'
 ```
 
-`54ea379156b9f3c36a3ec05ba3d161b16ef43fc4` 是 `poetry.lock` 里 `yufuquantsdk` 的 `resolved_reference`，也在 `We-Hack-Studio/nuts-sdk` 里。该提交的 `yufuquantsdk/clients.py` 与 bot 的调用一致。`--no-deps` 是为了不把 SDK 元数据里的 `websockets 8.1` / `httpx 0.14` 装回来；那两版装不上这台机器的 Python 3.12。`poetry.lock` 里的 `ccxt 1.43.94` 没有 `enable_demo_trading`，所以这里安装 `ccxt>=4.5.6`，而不是按 lock 安装。`requirements.txt` 里的 `wechat` 没有被 worker 导入，不安装；同一文件写明了 `ccxt>=4.5.6`。
+这次安装跟锁对齐：`pandas` 用 `^2.2.3`（锁里是 2.3.3），`ccxt>=4.5.6` 与 `requirements.txt` 相同（锁在 Python >=3.10 上是 4.5.96，在 3.9 上是 4.5.64，两版都有 `enable_demo_trading`）。SDK 使用锁里的 `resolved_reference`，并带上它自己的 `httpx 0.14.3` 和 `websockets 8.1`。`requirements.txt` 里的 `wechat` 没有被 worker 导入，不安装。
 
 3. 在 `127.0.0.1:8765`（可用 `NUTS_BOT_VERIFY_PORT` 改）启动 `scripts/standin.py`。它实现 SDK 实际请求的路径：`GET/PATCH/PUT/POST /api/v1/robots/9001/...` 和 `GET /ws/v1/streams/`。机器人 9001，`linear_perpetual`，`ETHUSDT`，`test_net` 为 false，默认 enabled。策略参数、201 根上涨 K 线、余额 1000 USDT、空仓都由这个替身和 mock 提供。
 4. 用 `scripts/launch_bot.py` 启动真实的 `main.py`。启动前把 `bot.exchanges.EXCHANGE_TABLE["binance"]` 换成 `MockExchange`。工厂只返回 Binance。不替换的话，`prepare()` 会去连交易所。验收不允许那样做。生成的配置带 `"httpProxy": ""`，产品代码会调用 `configure_http_proxy("", trust_env=False)`，强制直连，不使用 `127.0.0.1:7890`。harness 还会从子进程环境里去掉 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`，并设置 `NO_PROXY=127.0.0.1,localhost,::1`。
@@ -174,7 +173,7 @@ NUTS_BOT_VERIFY_ENABLED_FILE=/tmp/verify-nuts-bot/runs/<run-id>/enabled \
 
 代理只来自配置 `httpProxy` 或环境变量 `NUTS_BOT_HTTP_PROXY`。配置里的 `httpProxy` 优先。空字符串强制直连并忽略 `HTTP_PROXY`。不要写回 `http://127.0.0.1:7890`。
 
-`poetry.lock` 仍是 ccxt 1.43.94。那一版没有 `enable_demo_trading`，`use_demo_trading` 会抛 `ExchangeException`，并提示改用 `testNetMode=sandbox` 或安装 `ccxt>=4.5.6`。持仓风险优先调用 `fapiPrivateV2GetPositionRisk`。这些行为由 `bot/tests/test_exchange_network.py` 覆盖，不需要真实密钥，也不要为了看主机名去连交易所。
+`poetry.lock` 里的 ccxt 是 4.5.96（Python >=3.10）和 4.5.64（其余受支持的解释器），都提供 `enable_demo_trading`。只有安装的 ccxt 没有这个方法时，`use_demo_trading` 才抛 `ExchangeException`，并提示改用 `testNetMode=sandbox` 或安装 `ccxt>=4.5.6`。持仓风险优先调用 `fapiPrivateV2GetPositionRisk`。这些行为由 `bot/tests/test_exchange_network.py` 覆盖，不需要真实密钥，也不要为了看主机名去连交易所。
 
 ## Maintenance
 
