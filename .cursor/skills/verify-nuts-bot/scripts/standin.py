@@ -98,6 +98,19 @@ async def get_robot(request):
 async def get_credential(request):
     if not authorized(request):
         return reject(request)
+    if os.environ.get("NUTS_BOT_VERIFY_CREDENTIAL_STATUS") == "403":
+        record(
+            {
+                "kind": "rest",
+                "method": "GET",
+                "path": request.path,
+                "status": 403,
+            }
+        )
+        return web.json_response(
+            {"detail": "实盘机器人需先完成模拟和币安模拟盘验证"},
+            status=403,
+        )
     record(
         {
             "kind": "rest",
