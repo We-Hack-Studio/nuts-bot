@@ -35,6 +35,7 @@ def _order_type(value):
 class MockExchange:
     code = "binance"
     name = "Binance"
+    is_live = False
 
     def __init__(self):
         self.market_type = None
@@ -56,6 +57,15 @@ class MockExchange:
     def use_test_environment(self, mode):
         self.test_net = True
         _append({"event": "use_test_environment", "mode": mode})
+
+    def note_network(self, mode) -> None:
+        return None
+
+    def note_live_cap(self, config) -> None:
+        return None
+
+    async def settle_live(self, pair: str) -> None:
+        return None
 
     def configure_http_proxy(self, proxy, trust_env):
         cleaned = "" if proxy is None else str(proxy).strip()

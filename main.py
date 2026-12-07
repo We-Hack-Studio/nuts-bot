@@ -39,6 +39,7 @@ class Bot:
             uri=config["wsApiUri"],
         )
         self._strategy: Optional[Strategy] = None
+        self._exchange = None
 
     async def _prepare(self):
         await self._ws_client.auth(self._config["apiKey"])
@@ -72,6 +73,7 @@ class Bot:
                 "Unsupported exchange: {}".format(robot["exchange"]["name"])
             )
         exchange = exchange_cls()
+        self._exchange = exchange
         if "httpProxy" in self._config:
             exchange.configure_http_proxy(
                 self._config.get("httpProxy") or "", trust_env=False
@@ -201,6 +203,8 @@ class Bot:
                 if not robot["enabled"]:
                     logger.info("Robot it not enabled")
                     await self._ws_client.robot_log("未开启机器人...")
+                    if self._exchange is not None and self._exchange.is_live:
+                        await self._exchange.settle_live(self._strategy.pair)
                     await asyncio.sleep(10)
                     continue
 

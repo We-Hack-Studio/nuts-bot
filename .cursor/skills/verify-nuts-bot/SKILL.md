@@ -88,7 +88,7 @@ worker 离开坚果 API 无法进入可用状态。`Bot._prepare` 会先做 webs
 - `idle-when-disabled`
 - `periodic-report`
 
-`drive` 会先跑 doctor。doctor 失败就不做后面的动作。每个功能的前置条件、命令和终态写在 `features/` 里。默认 `launch` 是 enabled、空仓、ETHUSDT 永续，用来证明开仓挂单。`idle-when-disabled` 必须先 `launch --disabled`，或者在当前运行上执行 `fixture enabled false` 之后再 drive。drive 不会偷偷改开关来让自己通过。
+`drive` 会先跑 doctor。doctor 失败就不做后面的动作。每个功能的前置条件、命令和终态写在 `features/` 里。默认 `launch` 是 enabled、空仓、ETHUSDT 永续，用来证明开仓挂单。`idle-when-disabled` 必须先 `launch --disabled`，或者在当前运行上执行 `fixture enabled false` 之后再 drive。drive 不会偷偷改开关来让自己通过。这条检查的是模拟替身：`MockExchange.is_live` 固定为 false，关闭分支不会撤单，也不会写出 `place`。实盘限额和关闭后的撤单、`reduceOnly` 平仓由 `pytest bot/tests/test_live_funds.py` 覆盖。不要在这条 drive 里调用币安。
 
 改替身状态：
 

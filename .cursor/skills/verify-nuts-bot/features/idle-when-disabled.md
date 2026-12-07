@@ -30,3 +30,4 @@ Preconditions:
 - 关闭且还没同步过持仓时，反馈任务每 5 秒会在 `position["side"]` 上抛 `KeyError`，被主循环的任务吞掉。stderr 里因此可以有 `Traceback`。只要没有新的 `place`，这条仍然成立。不要为了消掉 Traceback 去改断言。
 - 启动时关闭的入口必须是 `launch --disabled`。在已经挂过单的实例上把 `place_events` 改成大于 0 也算通过，会把两个子功能混成一个。
 - drive 发现开关仍是 true 时会失败，并要求先 `launch --disabled` 或 `fixture enabled false`。
+- 这条 drive 的交易所是 `MockExchange`。`is_live` 固定为 false，`note_network(None)` 也不会把它改成 true。关闭后不撤已有挂单，也不平仓，并且不能多出 `place`。实盘关闭时的撤单和 `reduceOnly` 市价平仓在 `bot/tests/test_live_funds.py`。不要把本 drive 改成要求 `cancel`，也不要让它去连币安。
