@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Local stand-in for the nuts HTTP and websocket API the SDK calls.
 
-Routes match ``yufuquantsdk.clients`` (locked commit 54ea379). This is
-verification scaffolding, not the nuts service. It never forwards to an
-exchange. The worker under test is still ``main.py``.
+Routes match ``yufuquantsdk.clients``. poetry.lock resolves 94e84ba;
+``clients.py`` is unchanged from 54ea379. This stand-in is verification
+scaffolding, not the nuts service. It never forwards to an exchange.
+The worker under test is still ``main.py``.
 """
 
 import json
