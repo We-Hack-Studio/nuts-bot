@@ -408,19 +408,10 @@ def credential_socket_problem(pid):
 
 
 def assert_credential_denied(path, bot_pid):
-    sampled = {"done": False}
-
-    def exited():
-        if bot_has_exited(bot_pid):
-            return True
-        if not sampled["done"]:
-            sampled["done"] = True
-            problem = credential_socket_problem(bot_pid)
-            if problem:
-                fail(problem)
-        return False
-
-    if not wait_until(exited, 25):
+    problem = credential_socket_problem(bot_pid)
+    if problem:
+        fail(problem)
+    if not wait_until(lambda: bot_has_exited(bot_pid), 25):
         fail("bot still alive 25s after credentialKey 403")
     log = (path / "bot.stderr").read_text(encoding="utf-8", errors="replace")
     orders = journal_events(path / "orders.jsonl")
