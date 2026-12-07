@@ -5,6 +5,7 @@ import logging
 import pathlib
 from typing import Optional
 
+import httpx
 from yufuquantsdk.clients import RESTAPIClient, WebsocketAPIClient
 
 from bot.exceptions import (
@@ -43,9 +44,26 @@ class Bot:
         await self._ws_client.auth(self._config["apiKey"])
         await self._ws_client.sub(topics=[f"robot#{self._robot_id}.log"])
         robot = await self._rest_client.get_robot(self._robot_id)
-        credential_key = await self._rest_client.get_robot_credential_key(
-            self._robot_id
-        )
+        try:
+            credential_key = await self._rest_client.get_robot_credential_key(
+                self._robot_id
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 403:
+                raise
+            detail = "HTTP 403"
+            try:
+                body = exc.response.json()
+            except ValueError:
+                body = None
+            if (
+                isinstance(body, dict)
+                and isinstance(body.get("detail"), str)
+                and body["detail"]
+            ):
+                detail = body["detail"]
+            logger.error("credentialKey refused: %s", detail)
+            raise SystemExit(1)
 
         exchange_code = robot["exchange"]["code"]
         exchange_cls = exchange_factory(exchange_code)
