@@ -4,6 +4,7 @@
 From the repository root:
 
     .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot launch
+    .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot launch --credential-denied
     .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot doctor
     .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot drive evaluate-and-place-orders
     .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot cleanup
@@ -31,6 +32,7 @@ SDK_URL = (
 )
 CREDENTIAL_KEY = "verify-not-a-real-key"
 CREDENTIAL_SECRET = "verify-not-a-secret"
+CREDENTIAL_REFUSAL = "实盘机器人需先完成模拟和币安模拟盘验证"
 ROBOT_ID = "9001"
 FEATURES = (
     "start-register-ping",
@@ -369,7 +371,76 @@ def cleanup():
     print(f"cleanup: evidence kept at {evidence}")
 
 
-def launch(disabled):
+def bot_has_exited(pid):
+    """A zombie still occupies the pid until reaped."""
+    if pid <= 0:
+        return True
+    try:
+        text = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    zombie = False
+    for line in text.splitlines():
+        if line.startswith("State:"):
+            fields = line.split()
+            zombie = len(fields) > 1 and fields[1].startswith("Z")
+            break
+    if not zombie:
+        return False
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except OSError:
+        pass
+    return True
+
+
+def credential_socket_problem(pid):
+    if bot_has_exited(pid):
+        return None
+    for item in process_sockets(pid):
+        local_port = item["local"][1]
+        remote_ip, remote_port = item["remote"]
+        if local_port == 7890 or remote_port == 7890:
+            return "bot socket on port 7890"
+        if remote_port != 0 and not loopback(remote_ip):
+            return "bot non-loopback peer %s:%s" % (remote_ip, remote_port)
+    return None
+
+
+def assert_credential_denied(path, bot_pid):
+    problem = credential_socket_problem(bot_pid)
+    if problem:
+        fail(problem)
+    if not wait_until(lambda: bot_has_exited(bot_pid), 25):
+        fail("bot still alive 25s after credentialKey 403")
+    log = (path / "bot.stderr").read_text(encoding="utf-8", errors="replace")
+    orders = journal_events(path / "orders.jsonl")
+    journal = journal_events(path / "api.jsonl")
+    problems = []
+    if "Robot is ready to start" in log:
+        problems.append("stderr contains Robot is ready to start")
+    if "credentialKey refused:" not in log:
+        problems.append("stderr missing credentialKey refused:")
+    if CREDENTIAL_REFUSAL not in log:
+        problems.append("stderr missing the console refusal sentence")
+    banned = ("auth", "prepare", "use_test_net", "use_test_environment")
+    present = [
+        name for name in banned if any(item.get("event") == name for item in orders)
+    ]
+    if present:
+        problems.append("orders.jsonl contains " + ", ".join(present))
+    if not any(
+        item.get("method") == "GET"
+        and str(item.get("path", "")).endswith("/credentialKey/")
+        and item.get("status") == 403
+        for item in journal
+    ):
+        problems.append("GET credentialKey journal status is not 403")
+    if problems:
+        fail("credentialKey 403 did not stop cleanly\n" + "\n".join(problems) + "\n" + log[-2000:])
+
+
+def launch(disabled, credential_denied=False):
     if CURRENT.exists():
         try:
             state = read_state()
@@ -453,10 +524,14 @@ def launch(disabled):
     base_env["NUTS_BOT_VERIFY_ROBOT_ID"] = ROBOT_ID
     base_env["NUTS_BOT_VERIFY_API_JOURNAL"] = str(path / "api.jsonl")
     base_env["NUTS_BOT_VERIFY_ENABLED_FILE"] = str(path / "enabled")
+    base_env.pop("NUTS_BOT_VERIFY_CREDENTIAL_STATUS", None)
+    standin_env = base_env.copy()
+    if credential_denied:
+        standin_env["NUTS_BOT_VERIFY_CREDENTIAL_STATUS"] = "403"
     try:
         standin_pid = spawn(
             [str(VENV_PY), str(script_dir() / "standin.py")],
-            base_env,
+            standin_env,
             str(script_dir()),
             path / "standin.stdout",
             path / "standin.stderr",
@@ -483,23 +558,26 @@ def launch(disabled):
         state["BOT_PID"] = str(bot_pid)
         write_state(path, state)
 
-        def ready():
-            if not pid_alive(bot_pid):
-                return "dead"
-            stderr_path = path / "bot.stderr"
-            log = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.exists() else ""
-            pinged = any(
-                event.get("method") == "POST" and event.get("path", "").endswith("/ping/")
-                for event in journal_events(path / "api.jsonl")
-            )
-            if "Robot is ready to start" in log and pinged:
-                return "ready"
-            return None
+        if credential_denied:
+            assert_credential_denied(path, bot_pid)
+        else:
+            def ready():
+                if not pid_alive(bot_pid):
+                    return "dead"
+                stderr_path = path / "bot.stderr"
+                log = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.exists() else ""
+                pinged = any(
+                    event.get("method") == "POST" and event.get("path", "").endswith("/ping/")
+                    for event in journal_events(path / "api.jsonl")
+                )
+                if "Robot is ready to start" in log and pinged:
+                    return "ready"
+                return None
 
-        result = wait_until(ready, 25)
-        if result != "ready":
-            tail = (path / "bot.stderr").read_text(encoding="utf-8", errors="replace")[-2500:]
-            fail(f"worker did not become ready ({result}). stderr tail:\n{tail}")
+            result = wait_until(ready, 25)
+            if result != "ready":
+                tail = (path / "bot.stderr").read_text(encoding="utf-8", errors="replace")[-2500:]
+                fail(f"worker did not become ready ({result}). stderr tail:\n{tail}")
     except BaseException:
         cleanup()
         raise
@@ -507,7 +585,7 @@ def launch(disabled):
     print(f"RUN_DIR={path}")
     print(f"PORT={port}")
     print(f"ROBOT_ID={ROBOT_ID}")
-    print("READY=1")
+    print("STOPPED=1" if credential_denied else "READY=1")
 
 
 def doctor_report(state):
@@ -939,6 +1017,11 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
     launch_parser = sub.add_parser("launch", help="start the stand-in and the worker")
     launch_parser.add_argument("--disabled", action="store_true")
+    launch_parser.add_argument(
+        "--credential-denied",
+        action="store_true",
+        help="stand-in returns 403 for credentialKey and the worker must exit",
+    )
     sub.add_parser("doctor", help="read-only health check")
     drive_parser = sub.add_parser("drive", help="exercise one mapped feature")
     drive_parser.add_argument("feature")
@@ -964,7 +1047,7 @@ def main():
     parser = build_parser()
     args = parser.parse_args()
     if args.command == "launch":
-        launch(args.disabled)
+        launch(args.disabled, credential_denied=args.credential_denied)
     elif args.command == "doctor":
         doctor()
     elif args.command == "drive":

@@ -39,6 +39,8 @@ worker 离开坚果 API 无法进入可用状态。`Bot._prepare` 会先做 webs
 
 `launch --disabled` 把替身里的机器人设为关闭，其余相同。
 
+`launch --credential-denied` 只给替身进程设置 `NUTS_BOT_VERIFY_CREDENTIAL_STATUS=403`。替身的 `GET /api/v1/robots/9001/credentialKey/` 返回 403，`detail` 是「实盘机器人需先完成模拟和币安模拟盘验证」。worker 打出 `credentialKey refused:` 和这句正文后退出。这条命令不会等到 `Robot is ready to start`。成功时 stdout 含 `STOPPED=1`。`orders.jsonl` 没有 `auth` 事件。
+
 就绪的含义是可用，不是进程还活着。`launch` 会一直等到下面两条同时出现，最多 25 秒：
 
 - bot 的 stderr 出现 `Robot is ready to start`（`_prepare` 已完成，交易上下文已打出）
