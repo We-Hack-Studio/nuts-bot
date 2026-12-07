@@ -5,8 +5,10 @@ From the repository root:
 
     .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot launch
     .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot launch --credential-denied
+    .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot launch --limit-entry-exit
     .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot doctor
     .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot drive evaluate-and-place-orders
+    .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot drive paper-limit-entry-exit
     .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot cleanup
 """
 
@@ -30,6 +32,10 @@ SDK_URL = (
     "git+https://github.com/We-Hack-Studio/nuts-sdk.git"
     "@94e84ba1ee0ac12ba889c6c744c951e54bb51ba4"
 )
+# The SDK pin is websockets>=8.1,<9. 8.1 passes loop= into asyncio.Lock.
+# Python 3.10 removed that argument, so the socket never opens on 3.12.
+# 10.4 still exposes WebSocketClientProtocol, which this SDK constructs.
+WEBSOCKETS_SPEC = "websockets>=10.4,<11"
 CREDENTIAL_KEY = "verify-not-a-real-key"
 CREDENTIAL_SECRET = "verify-not-a-secret"
 CREDENTIAL_REFUSAL = "实盘机器人需先完成模拟和币安模拟盘验证"
@@ -38,8 +44,12 @@ FEATURES = (
     "start-register-ping",
     "sync-balance-position",
     "evaluate-and-place-orders",
+    "paper-limit-entry-exit",
     "idle-when-disabled",
     "periodic-report",
+)
+LIMIT_ENTRY_EXIT_PARAMETERS = (
+    '{"entry_price": 102, "exit_price": 110, "direction": 1, "amount": 0.2}\n'
 )
 
 
@@ -59,6 +69,35 @@ def evidence_dir(feature):
 def fail(message):
     sys.stderr.write(message.rstrip() + "\n")
     sys.exit(1)
+
+
+def pip_install(packages):
+    env = os.environ.copy()
+    env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+    command = [str(VENV_PY), "-m", "pip", "install", "-q", *packages]
+    result = subprocess.run(command, capture_output=True, text=True, env=env)
+    if result.returncode != 0:
+        sys.stderr.write(result.stdout)
+        sys.stderr.write(result.stderr)
+        fail("dependency install failed: " + " ".join(command))
+
+
+def websockets_major():
+    result = subprocess.run(
+        [
+            str(VENV_PY),
+            "-c",
+            "import websockets; print(websockets.__version__.split('.')[0])",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return 0
+    try:
+        return int(result.stdout.strip())
+    except ValueError:
+        return 0
 
 
 def ensure_venv():
@@ -83,27 +122,9 @@ def ensure_venv():
         text=True,
     )
     if probe.returncode != 0:
-        env = os.environ.copy()
-        env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
-        installs = [
-            [
-                str(VENV_PY),
-                "-m",
-                "pip",
-                "install",
-                "-q",
-                "pandas>=2.2.3,<3",
-                "ccxt>=4.5.6",
-                "aiohttp",
-                SDK_URL,
-            ],
-        ]
-        for command in installs:
-            result = subprocess.run(command, capture_output=True, text=True, env=env)
-            if result.returncode != 0:
-                sys.stderr.write(result.stdout)
-                sys.stderr.write(result.stderr)
-                fail("dependency install failed: " + " ".join(command))
+        pip_install(["pandas>=2.2.3,<3", "ccxt>=4.5.6", "aiohttp", SDK_URL])
+    if websockets_major() < 10:
+        pip_install([WEBSOCKETS_SPEC])
     os.execv(str(VENV_PY), [str(VENV_PY), str(Path(__file__).resolve()), *sys.argv[1:]])
 
 
@@ -440,7 +461,7 @@ def assert_credential_denied(path, bot_pid):
         fail("credentialKey 403 did not stop cleanly\n" + "\n".join(problems) + "\n" + log[-2000:])
 
 
-def launch(disabled, credential_denied=False):
+def launch(disabled, credential_denied=False, limit_entry_exit=False):
     if CURRENT.exists():
         try:
             state = read_state()
@@ -493,6 +514,12 @@ def launch(disabled, credential_denied=False):
     (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
     (path / "api.jsonl").write_text("", encoding="utf-8")
     (path / "orders.jsonl").write_text("", encoding="utf-8")
+    use_limit = bool(limit_entry_exit) and not credential_denied
+    if use_limit:
+        (path / "strategy-parameters.json").write_text(
+            LIMIT_ENTRY_EXIT_PARAMETERS,
+            encoding="utf-8",
+        )
     logs = repo_root() / ".logs"
     created_logs = "0" if logs.exists() else "1"
     state = {
@@ -501,6 +528,7 @@ def launch(disabled, credential_denied=False):
         "ROBOT_ID": ROBOT_ID,
         "API_KEY": api_key,
         "LAUNCH_DISABLED": "1" if disabled else "0",
+        "LIMIT_ENTRY_EXIT": "1" if use_limit else "0",
         "CREATED_DOT_LOGS": created_logs,
         "STANDIN_PID": "0",
         "BOT_PID": "0",
@@ -525,9 +553,14 @@ def launch(disabled, credential_denied=False):
     base_env["NUTS_BOT_VERIFY_API_JOURNAL"] = str(path / "api.jsonl")
     base_env["NUTS_BOT_VERIFY_ENABLED_FILE"] = str(path / "enabled")
     base_env.pop("NUTS_BOT_VERIFY_CREDENTIAL_STATUS", None)
+    base_env.pop("NUTS_BOT_VERIFY_PARAMETERS_FILE", None)
     standin_env = base_env.copy()
     if credential_denied:
         standin_env["NUTS_BOT_VERIFY_CREDENTIAL_STATUS"] = "403"
+    if use_limit:
+        standin_env["NUTS_BOT_VERIFY_PARAMETERS_FILE"] = str(
+            path / "strategy-parameters.json"
+        )
     try:
         standin_pid = spawn(
             [str(VENV_PY), str(script_dir() / "standin.py")],
@@ -930,6 +963,93 @@ def drive_idle(state, errors):
     return [f"place_events: {after}", "disabled_log: yes"]
 
 
+def drive_limit_entry_exit(state, errors):
+    if state.get("LIMIT_ENTRY_EXIT") != "1":
+        errors.append(
+            "precondition: this run was not launched with --limit-entry-exit. "
+            "Relaunch with that flag. This command does not change fixtures."
+        )
+        return []
+    if not enabled_flag(state):
+        errors.append(
+            "precondition: robot fixture is disabled. "
+            "Relaunch with --limit-entry-exit and without --disabled. "
+            "This command does not flip the fixture."
+        )
+        return []
+    position = exchange_state(state)["position"]
+    if int(position["side"]) != 0 or float(position["qty"]) != 0:
+        errors.append(
+            "precondition: exchange fixture is not flat. "
+            "paper-limit-entry-exit needs the default flat position. "
+            "This command does not change the fixture."
+        )
+        return []
+    found = wait_until(
+        lambda: (
+            "指定价格策略挂入场单" in bot_log(state)
+            and "指定价格策略本轮无需改单" in bot_log(state)
+        ),
+        35,
+    )
+    if not found:
+        errors.append(
+            "stderr did not show both 指定价格策略挂入场单 and "
+            "指定价格策略本轮无需改单 within 35s"
+        )
+    log = bot_log(state)
+    require("Traceback" not in log, "worker log contains a traceback", errors)
+    events = journal_events(Path(state["_dir"]) / "orders.jsonl")
+    require(
+        any(item.get("event") == "init" and item.get("class") == "MockExchange" for item in events),
+        "order journal has no MockExchange init",
+        errors,
+    )
+    require(
+        any(item.get("event") == "prepare" and item.get("test_net") is False for item in events),
+        "prepare did not record test_net false",
+        errors,
+    )
+    require(
+        not any(item.get("event") == "use_test_net" for item in events),
+        "use_test_net was called",
+        errors,
+    )
+    places = [item.get("order") or {} for item in events if item.get("event") == "place"]
+    if len(places) != 1:
+        errors.append("expected exactly one place event, found %s" % len(places))
+    else:
+        order = places[0]
+        if (
+            order.get("pair") != "ETHUSDT"
+            or order.get("order_type") != "limit"
+            or int(order.get("side", 0)) != 1
+        ):
+            errors.append("unexpected limit entry order %s" % order)
+        try:
+            qty_ok = abs(float(order.get("qty")) - 0.2) <= 1e-9
+        except (TypeError, ValueError):
+            qty_ok = False
+        if not qty_ok:
+            errors.append("unexpected limit entry qty %s" % order.get("qty"))
+        try:
+            price_ok = float(order.get("price")) == 102
+        except (TypeError, ValueError):
+            price_ok = False
+        if not price_ok:
+            errors.append("unexpected limit entry price %s" % order.get("price"))
+    require(
+        any("指定价格策略挂入场单" in text for text in robot_log_texts(state)),
+        "websocket robotLog is missing 指定价格策略挂入场单",
+        errors,
+    )
+    return [
+        "orders_placed: %s" % len(places),
+        "entry_log: " + ("yes" if "指定价格策略挂入场单" in log else "no"),
+        "unchanged_log: " + ("yes" if "指定价格策略本轮无需改单" in log else "no"),
+    ]
+
+
 def drive_report(state, errors):
     if not enabled_flag(state):
         errors.append(
@@ -964,6 +1084,8 @@ def drive(feature):
         extra = drive_sync(state, errors)
     elif feature == "evaluate-and-place-orders":
         extra = drive_start(state, errors) + drive_orders(state, errors)
+    elif feature == "paper-limit-entry-exit":
+        extra = drive_limit_entry_exit(state, errors)
     elif feature == "idle-when-disabled":
         extra = drive_idle(state, errors)
     elif feature == "periodic-report":
@@ -1022,6 +1144,11 @@ def build_parser():
         action="store_true",
         help="stand-in returns 403 for credentialKey and the worker must exit",
     )
+    launch_parser.add_argument(
+        "--limit-entry-exit",
+        action="store_true",
+        help="stand-in returns the paper limit entry/exit parameters",
+    )
     sub.add_parser("doctor", help="read-only health check")
     drive_parser = sub.add_parser("drive", help="exercise one mapped feature")
     drive_parser.add_argument("feature")
@@ -1047,7 +1174,11 @@ def main():
     parser = build_parser()
     args = parser.parse_args()
     if args.command == "launch":
-        launch(args.disabled, credential_denied=args.credential_denied)
+        launch(
+            args.disabled,
+            credential_denied=args.credential_denied,
+            limit_entry_exit=args.limit_entry_exit,
+        )
     elif args.command == "doctor":
         doctor()
     elif args.command == "drive":

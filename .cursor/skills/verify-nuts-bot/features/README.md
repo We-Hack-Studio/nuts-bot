@@ -38,5 +38,6 @@
 - [凭证被拒绝时退出](./credential-key-refused.md) 覆盖 credentialKey 返回 403 时进程退出。`orders.jsonl` 没有 `auth` 事件。
 - [同步余额和持仓](./sync-balance-position.md) 覆盖空仓和有仓两种上传结果。
 - [计算指标并挂单](./evaluate-and-place-orders.md) 覆盖启用状态下的开仓四笔限价单。
+- [指定价格入场出场](./paper-limit-entry-exit.md) 覆盖空仓时按入场价挂一笔限价单，以及下一轮不再改单。
 - [关闭后不再交易](./idle-when-disabled.md) 覆盖启动时关闭，以及运行中被关掉之后不再新增订单。
 - [定期汇报](./periodic-report.md) 覆盖约 30 秒一次的总况、持仓和 Store 日志。
