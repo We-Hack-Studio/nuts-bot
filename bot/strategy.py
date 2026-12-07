@@ -7,6 +7,11 @@ import pandas as pd
 
 from bot.enums import OrderType, Side
 from bot.exchanges.base import Exchange
+from bot.limit_entry_exit import (
+    parse_limit_entry_exit,
+    plan_limit_entry_exit,
+    reconcile_resting_order,
+)
 from bot.utils.math import cal_ewm, fib
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -349,7 +354,50 @@ class Strategy:
             offset_factor = self._parameters["shortAdditionDistance"]
         return offset_factor
 
+    async def _trade_limit_entry_exit(self, spec):
+        await asyncio.gather(self._sync_balance(), self._sync_position())
+        candles = await self._exchange.fetch_candles(pair=self.pair, period="1m")
+        close = float(candles[-1][4])
+        intent = plan_limit_entry_exit(
+            spec,
+            close,
+            self._position["side"],
+            self._position["qty"],
+        )
+        resting = await self._exchange.fetch_current_orders(self.pair)
+        decision = reconcile_resting_order(
+            intent,
+            resting,
+            self._trading_context["price_precision"],
+        )
+        if decision.cancel:
+            await self._exchange.cancel_current_orders(self.pair)
+        if decision.place is None:
+            message = "指定价格策略本轮无需改单"
+            logger.info(message)
+            await self._log_queue.put(message)
+            return
+        order = {
+            "pair": self.pair,
+            "order_type": OrderType.limit,
+            "side": decision.place.side,
+            "qty": decision.place.qty,
+            "price": round(decision.place.price, self._trading_context["price_precision"]),
+        }
+        await self._exchange.place_orders_batch([order])
+        if decision.place.role == "entry":
+            message = "指定价格策略挂入场单"
+        else:
+            message = "指定价格策略挂出场单"
+        logger.info(message)
+        await self._log_queue.put(message)
+
     async def trade_once(self):
+        spec = parse_limit_entry_exit(self._parameters)
+        if spec is not None:
+            await self._trade_limit_entry_exit(spec)
+            return
+
         await asyncio.gather(self._sync_balance(), self._sync_position())
 
         # sync store, note parameters was updated by robot
