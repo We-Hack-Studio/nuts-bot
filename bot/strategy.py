@@ -491,6 +491,10 @@ class Strategy:
             "pair": "ETHUSDT",
             "target_currency": "USDT",
             "market_type": "linear_perpetual",
+            # main.py always supplies these. Order helpers round with price_precision.
+            "price_precision": 4,
+            "price_tick": 0.01,
+            "qty_precision": 3,
         }
         strategy = cls(exchange=exchange)
         strategy.set_trading_context(context)

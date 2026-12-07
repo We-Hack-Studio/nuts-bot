@@ -1,1 +1,5 @@
 wechat==0.4.16
+# Binance Demo Trading needs enable_demo_trading. poetry.lock still pins
+# ccxt 1.43.94 because the yufuquant SDK URL 404s. Install this floor
+# when not using that lock. The verification skill does this itself.
+ccxt>=4.5.6

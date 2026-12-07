@@ -16,6 +16,7 @@ from bot.exceptions import (
     UnsupportedExchange,
 )
 from bot.exchanges import exchange_factory
+from bot.exchanges.base import apply_exchange_network
 from bot.log import config_logging
 from bot.strategy import Strategy
 
@@ -53,9 +54,16 @@ class Bot:
                 "Unsupported exchange: {}".format(robot["exchange"]["name"])
             )
         exchange = exchange_cls()
+        if "httpProxy" in self._config:
+            exchange.configure_http_proxy(
+                self._config.get("httpProxy") or "", trust_env=False
+            )
         exchange.set_market_type(market_type=robot["market_type"])
-        if robot["test_net"]:
-            exchange.use_test_net()
+        network_mode = apply_exchange_network(
+            exchange, bool(robot["test_net"]), self._config
+        )
+        if network_mode:
+            logger.info("Non-production exchange network: %s", network_mode)
         exchange.auth(credential_key=credential_key)
         await exchange.prepare()
 

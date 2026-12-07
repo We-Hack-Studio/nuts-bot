@@ -18,28 +18,52 @@ class Binance(Exchange):
         OrderType.trigger: "stop_market",
     }
 
+    def _position_risk_method(self):
+        default_type = self._ccxt_exchange.options["defaultType"]
+        if default_type == "future":
+            # GET /fapi/v1/positionRisk is retired (-5000). Prefer v2, which
+            # demo-fapi and the live USD-M API both still serve.
+            names = (
+                "fapiPrivateV2GetPositionRisk",
+                "fapiPrivateGetPositionRisk",
+                "fapiPrivate_get_positionrisk",
+            )
+        elif default_type == "delivery":
+            names = (
+                "dapiPrivateGetPositionRisk",
+                "dapiPrivate_get_positionrisk",
+            )
+        else:
+            raise ExchangeException(
+                "Invalid binance defaultType option: {}.".format(default_type)
+            )
+        for name in names:
+            method = getattr(self._ccxt_exchange, name, None)
+            if callable(method):
+                return method
+        raise ExchangeException(
+            "This ccxt build has no positionRisk method for {}.".format(default_type)
+        )
+
     async def fetch_position(self, pair: str):
         assert (
             self._ccxt_exchange.options["defaultType"] != "spot"
         ), "Doesn't support spots currently"
 
-        default_type = self._ccxt_exchange.options["defaultType"]
-        if default_type == "future":
-            method = getattr(self._ccxt_exchange, "fapiPrivate_get_positionrisk")
-        elif default_type == "delivery":
-            method = getattr(self._ccxt_exchange, "dapiPrivate_get_positionrisk")
-        else:
-            raise ExchangeException(
-                "Invalid binance defaultType option: {}.".format(default_type)
-            )
-
+        method = self._position_risk_method()
         try:
-            response = await method({"pair": pair})
+            response = await method({"symbol": pair})
         except Exception as exc:
             logger.exception(
                 "Failed to fetch position. Error from %s: %s", self.name, exc
             )
-            raise ExchangeException()
+            raise ExchangeException("Failed to fetch position") from exc
+
+        if isinstance(response, dict):
+            code = response.get("code")
+            message = response.get("msg") or response.get("message") or response
+            detail = message if code is None else "{} {}".format(code, message)
+            raise ExchangeException("Failed to fetch position: {}".format(detail))
 
         positions = []
         for p in response:
@@ -173,7 +197,7 @@ async def main():
 
     exchange = Binance()
     exchange.set_market_type("linear_perpetual")
-    exchange.use_test_net()
+    exchange.use_demo_trading()
     await exchange.prepare()
     exchange.auth(
         {
