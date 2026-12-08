@@ -6,9 +6,11 @@ From the repository root:
     .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot launch
     .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot launch --credential-denied
     .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot launch --limit-entry-exit
+    .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot launch --close-breakdown
     .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot doctor
     .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot drive evaluate-and-place-orders
     .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot drive paper-limit-entry-exit
+    .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot drive paper-close-breakdown
     .cursor/skills/verify-nuts-bot/scripts/verify-nuts-bot cleanup
 """
 
@@ -45,11 +47,15 @@ FEATURES = (
     "sync-balance-position",
     "evaluate-and-place-orders",
     "paper-limit-entry-exit",
+    "paper-close-breakdown",
     "idle-when-disabled",
     "periodic-report",
 )
 LIMIT_ENTRY_EXIT_PARAMETERS = (
     '{"entry_price": 102, "exit_price": 110, "direction": 1, "amount": 0.2}\n'
+)
+CLOSE_BREAKDOWN_PARAMETERS = (
+    '{"lookback": 20, "exit_lookback": 10, "amount": 0.05, "trade_side": "short"}\n'
 )
 
 
@@ -461,7 +467,9 @@ def assert_credential_denied(path, bot_pid):
         fail("credentialKey 403 did not stop cleanly\n" + "\n".join(problems) + "\n" + log[-2000:])
 
 
-def launch(disabled, credential_denied=False, limit_entry_exit=False):
+def launch(disabled, credential_denied=False, limit_entry_exit=False, close_breakdown=False):
+    if limit_entry_exit and close_breakdown:
+        fail("pass only one of --limit-entry-exit and --close-breakdown")
     if CURRENT.exists():
         try:
             state = read_state()
@@ -515,9 +523,19 @@ def launch(disabled, credential_denied=False, limit_entry_exit=False):
     (path / "api.jsonl").write_text("", encoding="utf-8")
     (path / "orders.jsonl").write_text("", encoding="utf-8")
     use_limit = bool(limit_entry_exit) and not credential_denied
+    use_breakdown = bool(close_breakdown) and not credential_denied
     if use_limit:
         (path / "strategy-parameters.json").write_text(
             LIMIT_ENTRY_EXIT_PARAMETERS,
+            encoding="utf-8",
+        )
+    if use_breakdown:
+        (path / "strategy-parameters.json").write_text(
+            CLOSE_BREAKDOWN_PARAMETERS,
+            encoding="utf-8",
+        )
+        (path / "closes.json").write_text(
+            json.dumps([100.0] * 200 + [99.0]),
             encoding="utf-8",
         )
     logs = repo_root() / ".logs"
@@ -529,6 +547,7 @@ def launch(disabled, credential_denied=False, limit_entry_exit=False):
         "API_KEY": api_key,
         "LAUNCH_DISABLED": "1" if disabled else "0",
         "LIMIT_ENTRY_EXIT": "1" if use_limit else "0",
+        "CLOSE_BREAKDOWN": "1" if use_breakdown else "0",
         "CREATED_DOT_LOGS": created_logs,
         "STANDIN_PID": "0",
         "BOT_PID": "0",
@@ -554,10 +573,11 @@ def launch(disabled, credential_denied=False, limit_entry_exit=False):
     base_env["NUTS_BOT_VERIFY_ENABLED_FILE"] = str(path / "enabled")
     base_env.pop("NUTS_BOT_VERIFY_CREDENTIAL_STATUS", None)
     base_env.pop("NUTS_BOT_VERIFY_PARAMETERS_FILE", None)
+    base_env.pop("NUTS_BOT_VERIFY_CLOSES_FILE", None)
     standin_env = base_env.copy()
     if credential_denied:
         standin_env["NUTS_BOT_VERIFY_CREDENTIAL_STATUS"] = "403"
-    if use_limit:
+    if use_limit or use_breakdown:
         standin_env["NUTS_BOT_VERIFY_PARAMETERS_FILE"] = str(
             path / "strategy-parameters.json"
         )
@@ -581,6 +601,8 @@ def launch(disabled, credential_denied=False, limit_entry_exit=False):
         bot_env["NUTS_BOT_VERIFY_ORDER_JOURNAL"] = str(path / "orders.jsonl")
         bot_env["NUTS_BOT_VERIFY_EXCHANGE_STATE"] = str(path / "exchange_state.json")
         bot_env["NUTS_BOT_VERIFY_MOCK"] = "1"
+        if use_breakdown:
+            bot_env["NUTS_BOT_VERIFY_CLOSES_FILE"] = str(path / "closes.json")
         bot_pid = spawn(
             [str(VENV_PY), str(script_dir() / "launch_bot.py"), str(path / "config.json")],
             bot_env,
@@ -1050,6 +1072,101 @@ def drive_limit_entry_exit(state, errors):
     ]
 
 
+def drive_close_breakdown(state, errors):
+    if state.get("CLOSE_BREAKDOWN") != "1":
+        errors.append(
+            "precondition: this run was not launched with --close-breakdown. "
+            "Relaunch with that flag. This command does not change fixtures."
+        )
+        return []
+    if not enabled_flag(state):
+        errors.append(
+            "precondition: robot fixture is disabled. "
+            "Relaunch with --close-breakdown and without --disabled. "
+            "This command does not flip the fixture."
+        )
+        return []
+    position = exchange_state(state)["position"]
+    if int(position["side"]) != 0 or float(position["qty"]) != 0:
+        errors.append(
+            "precondition: exchange fixture is not flat. "
+            "paper-close-breakdown needs the default flat position. "
+            "This command does not change the fixture."
+        )
+        return []
+    found = wait_until(
+        lambda: (
+            "收盘跌破策略挂入场单" in bot_log(state)
+            and "收盘策略本轮无需改单" in bot_log(state)
+        ),
+        35,
+    )
+    if not found:
+        errors.append(
+            "stderr did not show both 收盘跌破策略挂入场单 and "
+            "收盘策略本轮无需改单 within 35s"
+        )
+    log = bot_log(state)
+    require("Traceback" not in log, "worker log contains a traceback", errors)
+    events = journal_events(Path(state["_dir"]) / "orders.jsonl")
+    require(
+        any(item.get("event") == "init" and item.get("class") == "MockExchange" for item in events),
+        "order journal has no MockExchange init",
+        errors,
+    )
+    require(
+        any(item.get("event") == "prepare" and item.get("test_net") is False for item in events),
+        "prepare did not record test_net false",
+        errors,
+    )
+    require(
+        not any(item.get("event") == "use_test_net" for item in events),
+        "use_test_net was called",
+        errors,
+    )
+    require(
+        any(
+            item.get("event") == "candles" and item.get("period") == "4h"
+            for item in events
+        ),
+        "candles were not requested at period 4h",
+        errors,
+    )
+    places = [item.get("order") or {} for item in events if item.get("event") == "place"]
+    if len(places) != 1:
+        errors.append("expected exactly one place event, found %s" % len(places))
+    else:
+        order = places[0]
+        if (
+            order.get("pair") != "ETHUSDT"
+            or order.get("order_type") != "limit"
+            or int(order.get("side", 0)) != -1
+        ):
+            errors.append("unexpected short entry order %s" % order)
+        try:
+            qty_ok = abs(float(order.get("qty")) - 0.05) <= 1e-9
+        except (TypeError, ValueError):
+            qty_ok = False
+        if not qty_ok:
+            errors.append("unexpected short entry qty %s" % order.get("qty"))
+        try:
+            price_ok = float(order.get("price")) == 99
+        except (TypeError, ValueError):
+            price_ok = False
+        if not price_ok:
+            errors.append("unexpected short entry price %s" % order.get("price"))
+    require(
+        any("收盘跌破策略挂入场单" in text for text in robot_log_texts(state)),
+        "websocket robotLog is missing 收盘跌破策略挂入场单",
+        errors,
+    )
+    return [
+        "orders_placed: %s" % len(places),
+        "entry_log: " + ("yes" if "收盘跌破策略挂入场单" in log else "no"),
+        "unchanged_log: " + ("yes" if "收盘策略本轮无需改单" in log else "no"),
+    ]
+
+
 def drive_report(state, errors):
     if not enabled_flag(state):
         errors.append(
@@ -1086,6 +1203,8 @@ def drive(feature):
         extra = drive_start(state, errors) + drive_orders(state, errors)
     elif feature == "paper-limit-entry-exit":
         extra = drive_limit_entry_exit(state, errors)
+    elif feature == "paper-close-breakdown":
+        extra = drive_close_breakdown(state, errors)
     elif feature == "idle-when-disabled":
         extra = drive_idle(state, errors)
     elif feature == "periodic-report":
@@ -1149,6 +1268,11 @@ def build_parser():
         action="store_true",
         help="stand-in returns the paper limit entry/exit parameters",
     )
+    launch_parser.add_argument(
+        "--close-breakdown",
+        action="store_true",
+        help="stand-in returns the short close-breakdown parameters",
+    )
     sub.add_parser("doctor", help="read-only health check")
     drive_parser = sub.add_parser("drive", help="exercise one mapped feature")
     drive_parser.add_argument("feature")
@@ -1178,6 +1302,7 @@ def main():
             args.disabled,
             credential_denied=args.credential_denied,
             limit_entry_exit=args.limit_entry_exit,
+            close_breakdown=args.close_breakdown,
         )
     elif args.command == "doctor":
         doctor()

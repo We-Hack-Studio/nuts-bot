@@ -39,9 +39,11 @@ worker 离开坚果 API 无法进入可用状态。`Bot._prepare` 会先做 webs
 
 `launch --disabled` 把替身里的机器人设为关闭，其余相同。
 
-`launch --credential-denied` 只给替身进程设置 `NUTS_BOT_VERIFY_CREDENTIAL_STATUS=403`。替身的 `GET /api/v1/robots/9001/credentialKey/` 返回 403，`detail` 是「实盘机器人需先完成模拟和币安模拟盘验证」。worker 打出 `credentialKey refused:` 和这句正文后退出。这条命令不会等到 `Robot is ready to start`。成功时 stdout 含 `STOPPED=1`。`orders.jsonl` 没有 `auth` 事件。这条命令不设置指定价格参数，即使同时带了 `--limit-entry-exit`。
+`launch --credential-denied` 只给替身进程设置 `NUTS_BOT_VERIFY_CREDENTIAL_STATUS=403`。替身的 `GET /api/v1/robots/9001/credentialKey/` 返回 403，`detail` 是「实盘机器人需先完成模拟和币安模拟盘验证」。worker 打出 `credentialKey refused:` 和这句正文后退出。这条命令不会等到 `Robot is ready to start`。成功时 stdout 含 `STOPPED=1`。`orders.jsonl` 没有 `auth` 事件。这条命令不设置指定价格参数，即使同时带了 `--limit-entry-exit`。同时带 `--close-breakdown` 也不写收盘参数，也不写收盘价文件。
 
 `launch --limit-entry-exit` 在运行目录写入 `strategy-parameters.json`，内容是 `{"entry_price": 102, "exit_price": 110, "direction": 1, "amount": 0.2}`。只有替身进程拿到 `NUTS_BOT_VERIFY_PARAMETERS_FILE`。`state.env` 里 `LIMIT_ENTRY_EXIT=1`。默认 `launch` 不写这个文件，替身仍返回代码里的 `PARAMETERS`。`evaluate-and-place-orders` 仍看到网格参数，并仍期望 4 笔 ETHUSDT 限价买单，数量 0.3。
+
+`launch --close-breakdown` 不能和 `--limit-entry-exit` 一起用。它写入的参数是 `{"lookback": 20, "exit_lookback": 10, "amount": 0.05, "trade_side": "short"}`。替身进程拿到这份参数。bot 进程另外拿到 `NUTS_BOT_VERIFY_CLOSES_FILE`，内容是 200 根收盘价 100 和最后一根 99。`state.env` 里 `CLOSE_BREAKDOWN=1`。默认 `launch` 不设置这个文件，mock 仍返回从 100 起每根加 0.01 的 201 根 K 线。
 
 就绪的含义是可用，不是进程还活着。`launch` 会一直等到下面两条同时出现，最多 25 秒：
 
@@ -85,6 +87,7 @@ worker 离开坚果 API 无法进入可用状态。`Bot._prepare` 会先做 webs
 - `sync-balance-position`
 - `evaluate-and-place-orders`
 - `paper-limit-entry-exit`
+- `paper-close-breakdown`
 - `idle-when-disabled`
 - `periodic-report`
 

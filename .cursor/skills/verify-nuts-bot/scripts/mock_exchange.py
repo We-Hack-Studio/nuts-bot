@@ -28,6 +28,13 @@ def _state():
     return json.loads(STATE.read_text(encoding="utf-8"))
 
 
+def _closes():
+    path = os.environ.get("NUTS_BOT_VERIFY_CLOSES_FILE")
+    if not path:
+        return [100.0 + index * 0.01 for index in range(201)]
+    return [float(close) for close in json.loads(Path(path).read_text(encoding="utf-8"))]
+
+
 def _order_type(value):
     return value.value if hasattr(value, "value") else str(value)
 
@@ -109,8 +116,7 @@ class MockExchange:
 
     async def fetch_candles(self, pair: str, period: str):
         candles = []
-        for index in range(201):
-            close = 100.0 + index * 0.01
+        for index, close in enumerate(_closes()):
             candles.append(
                 [1_700_000_000_000 + index * 60_000, close, close, close, close, 1.0]
             )
