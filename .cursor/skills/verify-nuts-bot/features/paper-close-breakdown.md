@@ -12,6 +12,7 @@
 - 在坚果里启用机器人，把策略参数设成 lookback 20、exit_lookback 10、trade_side short，以及一个小的 amount。
 - 启动 worker。worker 自己循环，不需要再发一个下单命令。
 - K 线周期是 4 小时。回看数的是 K 线根数，控制台里已经跑过的 ETHUSDT 回测也是 4 小时。
+- 之后的 Demo 使用 lookback 20、exit_lookback 10、trade_side short，以及一个小的 amount。这次 drive 不调用币安。
 
 ## Driving it with verify-nuts-bot
 

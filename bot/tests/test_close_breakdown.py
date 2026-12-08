@@ -77,10 +77,13 @@ def test_bad_trade_side_raises(trade_side):
         {"lookback": True},
         {"lookback": "nope"},
         {"exit_lookback": 0},
+        {"lookback": "1.5"},
         {"amount": 0},
         {"amount": -0.1},
+        {"amount": True},
         {"stop_pct": 0},
         {"stop_pct": -1},
+        {"stop_pct": True},
         {"stop_pct": "nope"},
     ],
 )
@@ -94,6 +97,14 @@ def test_omitted_stop_is_absent():
     assert parse_close_extreme(_raw(stop_pct=None)).stop_pct is None
     assert parse_close_extreme(_raw(stop_pct="")).stop_pct is None
     assert parse_close_extreme(_raw(stop_pct=10)).stop_pct == 10
+    assert parse_close_extreme(_raw(stop_pct=0.123456789)).stop_pct == 0.12345679
+
+
+def test_numeric_strings_parse():
+    parsed = parse_close_extreme(
+        _raw(lookback="20", exit_lookback="10", amount="0.05")
+    )
+    assert parsed == CloseExtreme(20, 10, 0.05, -1, None)
 
 
 def test_mixed_families_conflict_and_do_not_parse():
@@ -171,7 +182,7 @@ class _Book:
     async def fetch_candles(self, pair, period):
         self.periods.append(period)
         return [
-            [index, close, close, close, close, 1.0]
+            [index, close + 3, close + 2, close + 1, close, 1.0]
             for index, close in enumerate(self.closes)
         ]
 
