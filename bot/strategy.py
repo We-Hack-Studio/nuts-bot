@@ -5,6 +5,11 @@ from typing import Any, Dict, Union
 
 import pandas as pd
 
+from bot.close_breakdown import (
+    parameter_families_conflict,
+    parse_close_extreme,
+    plan_close_extreme,
+)
 from bot.enums import OrderType, Side
 from bot.exchanges.base import Exchange
 from bot.limit_entry_exit import (
@@ -392,7 +397,61 @@ class Strategy:
         logger.info(message)
         await self._log_queue.put(message)
 
+    async def _trade_close_extreme(self, spec):
+        await asyncio.gather(self._sync_balance(), self._sync_position())
+        candles = await self._exchange.fetch_candles(pair=self.pair, period="4h")
+        closes = [float(candle[4]) for candle in candles]
+        intent = plan_close_extreme(
+            spec,
+            closes,
+            self._position["side"],
+            self._position["qty"],
+            self._position["avg_price"],
+        )
+        resting = await self._exchange.fetch_current_orders(self.pair)
+        decision = reconcile_resting_order(
+            intent,
+            resting,
+            self._trading_context["price_precision"],
+        )
+        if decision.cancel:
+            await self._exchange.cancel_current_orders(self.pair)
+        if decision.place is None:
+            message = "收盘策略本轮无需改单"
+        elif decision.place.role == "entry" and spec.side == -1:
+            message = "收盘跌破策略挂入场单"
+        elif decision.place.role == "entry":
+            message = "收盘突破策略挂入场单"
+        elif spec.side == -1:
+            message = "收盘跌破策略挂出场单"
+        else:
+            message = "收盘突破策略挂出场单"
+        if decision.place is not None:
+            order = {
+                "pair": self.pair,
+                "order_type": OrderType.limit,
+                "side": decision.place.side,
+                "qty": decision.place.qty,
+                "price": round(
+                    decision.place.price, self._trading_context["price_precision"]
+                ),
+            }
+            await self._exchange.place_orders_batch([order])
+        logger.info(message)
+        await self._log_queue.put(message)
+
     async def trade_once(self):
+        if parameter_families_conflict(self._parameters):
+            message = "策略参数混有指定价格和收盘字段，本轮不交易"
+            logger.info(message)
+            await self._log_queue.put(message)
+            return
+
+        extreme = parse_close_extreme(self._parameters)
+        if extreme is not None:
+            await self._trade_close_extreme(extreme)
+            return
+
         spec = parse_limit_entry_exit(self._parameters)
         if spec is not None:
             await self._trade_limit_entry_exit(spec)
